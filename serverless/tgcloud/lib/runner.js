@@ -21,12 +21,15 @@ import { emptyReport } from './format.js';
 import { fetchPage, killSwitchOn, PageFailed, StopSlice } from './kleinanzeigen.js';
 import * as searchLog from './search-log.js';
 import { buildSearchUrls } from './search-url.js';
+import { stretchCapEur } from './verdict.js';
 import * as store from './store.js';
 
 function inPriceRange(price, spec) {
   if (price === null) return true; // unknown on the card: the detail page decides
   if (spec.min_price_eur !== null && price < spec.min_price_eur) return false;
-  return spec.max_price_eur === null || price <= spec.max_price_eur;
+  // up to the silent stretch cap; over-budget picks stay ineligible (hard fail
+  // in lib/checks.js), so they are never notified unless clearly worth it
+  return spec.max_price_eur === null || price <= stretchCapEur(spec.max_price_eur);
 }
 
 /** Kleinanzeigen appends results from outside the radius; skip those before spending a fetch and an LLM call. */
@@ -90,7 +93,7 @@ async function collectResults(search, state, budget) {
 async function fetchDetails(search, state, budget) {
   const skipped = new Set(); // network errors this slice: retried in a later one
   for (;;) {
-    const batch = (await store.listingsToFetch(search.id, skipped.size + 10)).filter((l) => !skipped.has(l.listing_id));
+    const batch = (await store.listingsToFetch(search.id, skipped.size + 10, search.spec.max_price_eur)).filter((l) => !skipped.has(l.listing_id));
     if (batch.length === 0) return skipped.size === 0;
     for (const listing of batch) {
       let page;
@@ -125,7 +128,7 @@ async function fetchDetails(search, state, budget) {
 
 async function evaluatePending(search, state, budget, llm) {
   for (;;) {
-    const batch = await store.listingsToEvaluate(search.id, EVALUATOR_PROMPT_VERSION, 5);
+    const batch = await store.listingsToEvaluate(search.id, EVALUATOR_PROMPT_VERSION, 5, search.spec.max_price_eur);
     if (batch.length === 0) return;
     for (const listing of batch) {
       if (budget.llmCalls <= 0) throw new StopSlice('llm-budget');

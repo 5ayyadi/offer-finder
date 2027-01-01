@@ -38,3 +38,7 @@ npx tgcloud migrate # apply schema changes (separate, explicit)
 2. Tap a pick number, then 👍 / 👎 / 💾 / ✅ under the offer. 💾 picks show
    up under `/saved`; a 👎 listing never comes back.
 3. `/help` lists the new buttons and `/saved`.
+4. `/searches`: one digest line per search (🟢/🟡/🔴). Tap 🏆 Verdict:
+   ranked options, why #1, offer price, number buttons open offers.
+   Reopen it: same text, no new LLM call. A pick slightly over budget
+   only appears as a 💡 line / alert when it clearly beats the rest.
