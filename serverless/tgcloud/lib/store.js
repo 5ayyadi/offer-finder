@@ -185,11 +185,12 @@ export async function addCard(searchId, card, inRange, cardPriceEur = null) {
   };
 }
 
-export async function listingsToFetch(searchId, limit) {
+export async function listingsToFetch(searchId, limit, maxPriceEur = null) {
   const rows = await db.all(sql`
     SELECT l.* FROM search_listings sl JOIN listings l ON l.listing_id = sl.listing_id
     WHERE sl.search_id = ${searchId} AND sl.in_range = 1 AND l.status = 'discovered'
-    ORDER BY sl.first_seen_at, l.listing_id LIMIT ${limit}`);
+    ORDER BY CASE WHEN ${maxPriceEur} IS NOT NULL AND l.price_eur > ${maxPriceEur} THEN 1 ELSE 0 END,
+      sl.first_seen_at, l.listing_id LIMIT ${limit}`);
   return rows.map(toListing);
 }
 
@@ -216,13 +217,14 @@ export async function countFetchAttempt(listingId, maxAttempts) {
 
 // --- evaluations ----------------------------------------------------------------------------------
 
-export async function listingsToEvaluate(searchId, promptVersion, limit) {
+export async function listingsToEvaluate(searchId, promptVersion, limit, maxPriceEur = null) {
   const rows = await db.all(sql`
     SELECT l.* FROM search_listings sl JOIN listings l ON l.listing_id = sl.listing_id
     WHERE sl.search_id = ${searchId} AND sl.in_range = 1 AND l.status = 'fetched'
       AND NOT EXISTS (SELECT 1 FROM evaluations e
         WHERE e.listing_id = l.listing_id AND e.search_id = sl.search_id AND e.prompt_version = ${promptVersion})
-    ORDER BY sl.first_seen_at, l.listing_id LIMIT ${limit}`);
+    ORDER BY CASE WHEN ${maxPriceEur} IS NOT NULL AND l.price_eur > ${maxPriceEur} THEN 1 ELSE 0 END,
+      sl.first_seen_at, l.listing_id LIMIT ${limit}`);
   return rows.map(toListing);
 }
 
@@ -253,11 +255,11 @@ export async function getOffer(evaluationId) {
 // --- picks and notifications ------------------------------------------------------------------------
 
 const PICK_COLUMNS = sql.raw(`e.id AS evaluation_id, e.search_id, e.score, e.judgment, e.input,
-  l.listing_id, l.url, l.title, l.price_raw, l.location_text, l.image_urls, l.attributes`);
+  l.listing_id, l.url, l.title, l.price_raw, l.price_eur, l.location_text, l.image_urls, l.attributes`);
 
 const toPick = (row) => ({
   ...row,
-  listing: toListing({ listing_id: row.listing_id, url: row.url, title: row.title, price_raw: row.price_raw, location_text: row.location_text, image_urls: row.image_urls, attributes: row.attributes }),
+  listing: toListing({ listing_id: row.listing_id, url: row.url, title: row.title, price_raw: row.price_raw, price_eur: row.price_eur, location_text: row.location_text, image_urls: row.image_urls, attributes: row.attributes }),
   evaluation: { judgment: json(row.judgment), checks: json(row.input).checks },
   evaluationId: row.evaluation_id,
 });
@@ -564,3 +566,45 @@ export async function pendingPriceAlerts(limit) {
 export const markPriceAlertSent = ({ userId, listingId, newPriceEur }) => db.run(sql`
   UPDATE price_alerts SET sent_at = ${clock.now()}
   WHERE user_id = ${userId} AND listing_id = ${listingId} AND new_price_eur = ${newPriceEur}`);
+
+// --- verdict view and stretch picks -------------------------------------------------------------------
+
+/** Best eligible pick of a search ({ score, price_eur }) or null: the /searches digest input. */
+export const bestPick = (searchId, promptVersion) => db.get(sql`
+  SELECT e.score, l.price_eur FROM evaluations e JOIN listings l ON l.listing_id = e.listing_id
+  WHERE e.search_id = ${searchId} AND e.prompt_version = ${promptVersion} AND e.eligible = 1
+  ORDER BY e.score DESC, e.id LIMIT 1`);
+
+/**
+ * Evaluated listings of one search priced over budget but inside the stretch cap,
+ * best first. They are ineligible by construction (over budget is a hard fail), so
+ * normal pick notifications never include them; lib/notify.js decides if one is
+ * clearly worth surfacing. Requirements mismatches are filtered by the caller.
+ */
+export async function stretchPicksForSearch(searchId, promptVersion, maxPriceEur, capEur, limit = 5) {
+  const rows = await db.all(sql`
+    SELECT ${PICK_COLUMNS}
+    FROM evaluations e JOIN listings l ON l.listing_id = e.listing_id
+    WHERE e.search_id = ${searchId} AND e.prompt_version = ${promptVersion}
+      AND l.price_eur > ${maxPriceEur} AND l.price_eur <= ${capEur} AND e.score >= 70
+    ORDER BY e.score DESC, e.id LIMIT ${limit}`);
+  return rows.map(toPick);
+}
+
+/**
+ * Stretch candidates waiting for a possible alert: active subscriptions, strong
+ * evaluations priced over that search's budget (cap checked by the caller, who
+ * knows the spec), never sent to that user. Best first.
+ */
+export async function stretchCandidates(promptVersion, limit = 200) {
+  const rows = await db.all(sql`
+    SELECT s.user_id, s.chat_id, s.min_score, se.spec, ${PICK_COLUMNS}
+    FROM subscriptions s
+    JOIN searches se ON se.id = s.search_id
+    JOIN evaluations e ON e.search_id = s.search_id AND e.prompt_version = ${promptVersion} AND e.score >= 70
+    JOIN listings l ON l.listing_id = e.listing_id
+    WHERE s.status = 'active' AND l.price_eur IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id = s.user_id AND n.listing_id = e.listing_id)
+    ORDER BY e.score DESC, e.id LIMIT ${limit}`);
+  return rows.map((row) => ({ ...toPick(row), user_id: row.user_id, chat_id: row.chat_id, min_score: row.min_score, spec: json(row.spec) }));
+}

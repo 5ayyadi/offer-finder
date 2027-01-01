@@ -33,9 +33,20 @@ Weak points in that story:
      prices are compared on every run; a drop of at least 5% and 10 € queues
      a `price_alerts` row for everyone who was sent or saved the listing,
      and the tick sends it. Gone/sold detection is still open.
-3. Seller message draft: one tap writes a polite German message to the seller
+3. Verdict view + silent stretch budget (user design, 2027-01-01):
+   - Implemented on `feature/verdict-view`, not yet deployed. /searches is a
+     one-line digest per search (🟢 buy now: price / 🟡 wait / 🔴 skip all).
+     🏆 Verdict shows all options ranked, verdict first: 🟢/🟡/🔴 per pick,
+     one-line why for #1, suggested offer + walk-away price. One LLM call
+     over the top 5, cached in app_state until picks/prices change;
+     score-based fallback if the LLM fails. No schema change, no migrate.
+   - Backend also collects/evaluates up to budget +20% (min +20 €, max
+     +150 €), in-budget first. Stretch picks are never notified normally;
+     only when one beats the best in-budget pick by 8+ (or 85+ with none)
+     does a 💡 alert go out, and it shows as a 💡 line in the verdict view.
+4. Seller message draft: one tap writes a polite German message to the seller
    (availability, condition questions from the evaluation, pickup time).
-4. First-run polish: progress that finishes without Continue where possible,
+5. First-run polish: progress that finishes without Continue where possible,
    and a useful "nothing yet, here is what I checked" summary.
    - 2027-01-01: implemented locally, not yet deployed. Root cause: 30 s
      invocation cap, slices of 18 s / 15 requests / 8 LLM calls, so a search

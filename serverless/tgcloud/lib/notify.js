@@ -3,6 +3,12 @@
 // listing reaches a user once whichever of their searches found it, and a failed
 // send is simply retried by the next tick.
 import { api } from 'sdk';
+import { CONFIG } from './config.js';
+import { services } from './services.js';
+import {
+  VERDICT_SCHEMA, VERDICT_SYSTEM_PROMPT, fallbackVerdict, formatVerdictView,
+  isStretchPrice, parseVerdict, stretchCapEur, stretchWorthIt, verdictKey,
+} from './verdict.js';
 import { EVALUATOR_PROMPT_VERSION } from './evaluator.js';
 import { CAPTION_LIMIT, escapeHtml, formatOffer, formatPickList, offerKeyboard, plural, shorten, town } from './format.js';
 import * as searchLog from './search-log.js';
@@ -99,6 +105,7 @@ export async function notifyPending({ budget, limit = 200 }) {
   }
 
   let total = await sendPriceAlerts({ budget });
+  total += await sendStretchAlerts({ budget });
   const skippedUsers = new Set();
   for (const group of groups.values()) {
     if (budget.timeLeft() < 2000) break;
@@ -223,6 +230,145 @@ export async function sendPriceAlerts({ budget, limit = 50 }) {
     await store.markPriceAlertSent({
       userId: alert.user_id, listingId: alert.listing_id, newPriceEur: alert.new_price_eur,
     });
+    sent++;
+  }
+  return sent;
+}
+
+// --- verdict view ---------------------------------------------------------------------------------------
+
+const MAX_VERDICT_PICKS = 8; // shown ranked
+const MAX_COMPARED_PICKS = 5; // sent to the LLM
+
+const notMismatch = (pick) => pick.evaluation.judgment.product_assessment.requirements_match !== 'mismatch';
+
+/** The best stretch pick of a search, if it clearly beats the best in-budget score. */
+async function qualifyingStretch(search, bestInBudgetScore) {
+  const max = search.spec.max_price_eur;
+  if (max === null) return null;
+  const candidates = await store.stretchPicksForSearch(
+    search.id, EVALUATOR_PROMPT_VERSION, max, stretchCapEur(max));
+  return candidates.find((pick) => notMismatch(pick)
+    && stretchWorthIt(pick.evaluation.judgment.score, bestInBudgetScore)) ?? null;
+}
+
+function verdictPrompt(search, picks) {
+  const options = picks.map((pick, i) => ({
+    n: i + 1,
+    title: pick.listing.title,
+    price_eur: pick.listing.price_eur,
+    score: pick.evaluation.judgment.score,
+    tier: pick.evaluation.judgment.product_assessment.tier,
+    product: pick.evaluation.judgment.product_assessment.summary,
+    deal: pick.evaluation.judgment.deal_assessment.summary,
+    concerns: pick.evaluation.judgment.concerns.filter((c) => c.verified).map((c) => c.claim),
+    distance_km: pick.evaluation.checks.distance_km,
+  }));
+  return `SEARCH: ${search.spec.query}, budget ${search.spec.max_price_eur ?? 'any'} €\nOPTIONS (ranked):\n${JSON.stringify(options, null, 2)}`;
+}
+
+/**
+ * One LLM comparison of the top picks, cached in app_state per search until the
+ * picks or prices change. LLM failure → score-based fallback, not cached.
+ */
+async function verdictFor(search, compared, stretchPick) {
+  const key = verdictKey(compared, stretchPick);
+  const cacheKey = `verdict:${search.id}`;
+  const cached = await store.getState(cacheKey).then((v) => (v ? JSON.parse(v) : null)).catch(() => null);
+  if (cached?.key === key) return cached.verdict;
+  let verdict;
+  try {
+    const answer = await services.llm().complete({
+      task: 'verdict',
+      system: VERDICT_SYSTEM_PROMPT,
+      user: verdictPrompt(search, compared),
+      schema: VERDICT_SCHEMA,
+      parse: (raw) => parseVerdict(raw, compared),
+    });
+    verdict = answer.value;
+  } catch (error) {
+    console.warn(`search ${search.id}: verdict LLM failed (${error.message}), using fallback`);
+    return fallbackVerdict(compared, CONFIG.recommendationThreshold);
+  }
+  const stored = { ...verdict, best_price_eur: compared[0]?.listing.price_eur ?? null };
+  await store.setState(cacheKey, JSON.stringify({ key, verdict: stored })).catch(() => {});
+  return stored;
+}
+
+/**
+ * Tapping a search: all current options ranked, verdict first, plus a 💡 line
+ * when a stretch pick clearly wins. → options shown (0 = nothing evaluated yet)
+ */
+export async function sendVerdictView({ userId, chatId, search }) {
+  const all = await tasted(userId,
+    await store.picksForSearch(search.id, userId, 0, EVALUATOR_PROMPT_VERSION));
+  const picks = all.slice(0, MAX_VERDICT_PICKS);
+  const bestScore = picks[0]?.evaluation.judgment.score ?? null;
+  const stretchPick = await qualifyingStretch(search, bestScore);
+  if (picks.length === 0 && !stretchPick) return 0;
+
+  const compared = picks.slice(0, MAX_COMPARED_PICKS);
+  const verdict = compared.length
+    ? await verdictFor(search, compared, stretchPick)
+    : { verdicts: [], why: null, offer_eur: null, walk_away_eur: null };
+  const view = formatVerdictView({
+    spec: search.spec, picks, total: all.length, verdict, stretchPick,
+  });
+  await sendWithFallback(
+    { chat_id: chatId, text: view.text, reply_markup: offerKeyboard(view.buttons) }, view.plain);
+  for (const pick of [...picks, ...(stretchPick ? [stretchPick] : [])]) {
+    await store.recordNotification({
+      userId, listingId: pick.listing.listing_id, evaluationId: pick.evaluationId, searchId: search.id,
+    });
+  }
+  return picks.length + (stretchPick ? 1 : 0);
+}
+
+// --- stretch alerts ----------------------------------------------------------------------------------------
+
+/**
+ * Silent stretch budget: an over-budget pick is announced only when it clearly
+ * beats the best in-budget pick (lib/verdict.js stretchWorthIt). One per user
+ * and search per tick. → alerts sent
+ */
+export async function sendStretchAlerts({ budget }) {
+  let sent = 0;
+  const bestBySearch = new Map();
+  const alerted = new Set();
+  for (const candidate of await store.stretchCandidates(EVALUATOR_PROMPT_VERSION)) {
+    if (budget.timeLeft() < 2000) break;
+    const { spec } = candidate;
+    if (!isStretchPrice(candidate.listing.price_eur, spec.max_price_eur)) continue;
+    if (!notMismatch(candidate)) continue;
+    const score = candidate.evaluation.judgment.score;
+    if (score < candidate.min_score) continue;
+    const groupKey = `${candidate.user_id}:${candidate.search_id}`;
+    if (alerted.has(groupKey)) continue;
+    if (!bestBySearch.has(candidate.search_id)) {
+      const best = await store.bestPick(candidate.search_id, EVALUATOR_PROMPT_VERSION);
+      bestBySearch.set(candidate.search_id, best?.score ?? null);
+    }
+    if (!stretchWorthIt(score, bestBySearch.get(candidate.search_id))) continue;
+    const hidden = (await store.feedbackOf(candidate.user_id))
+      .some((f) => f.listing_id === candidate.listing.listing_id && (f.verdict === 'dislike' || f.verdict === 'bought'));
+    if (hidden) continue;
+    const over = candidate.listing.price_eur - spec.max_price_eur;
+    const why = shorten(candidate.evaluation.judgment.deal_assessment.summary, 80);
+    const text = `💡 +${over} € over budget, worth it: ${shorten(candidate.listing.title, 50)} ${candidate.listing.price_eur} € — ${why}`;
+    try {
+      await sendWithFallback(
+        { chat_id: candidate.chat_id, text: escapeHtml(text, false), reply_markup: keyboard([['👀 View', `offer:${candidate.evaluationId}`]]) },
+        text);
+    } catch (error) {
+      console.warn(`chat ${candidate.chat_id}: stretch alert not delivered: ${error.description ?? error.message}`);
+      if (error.code === 429) break;
+      continue;
+    }
+    await store.recordNotification({
+      userId: candidate.user_id, listingId: candidate.listing.listing_id,
+      evaluationId: candidate.evaluationId, searchId: candidate.search_id,
+    });
+    alerted.add(groupKey);
     sent++;
   }
   return sent;

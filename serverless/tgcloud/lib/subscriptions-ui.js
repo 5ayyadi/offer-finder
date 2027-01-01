@@ -6,9 +6,9 @@ import { CONFIG } from './config.js';
 import { clock } from './clock.js';
 import { startEdit } from './conversation.js';
 import { EVALUATOR_PROMPT_VERSION } from './evaluator.js';
-import { plural } from './format.js';
-import { sendSearchPicks } from './notify.js';
-import { placesText, priceText } from './spec.js';
+import { sendVerdictView } from './notify.js';
+import { digestLine } from './verdict.js';
+import { placesText } from './spec.js';
 import * as store from './store.js';
 import { ago, edit, editButtons, keyboard, send } from './telegram.js';
 import { limitText } from './texts.js';
@@ -21,15 +21,16 @@ function lastChecked(sub) {
 }
 
 async function card(sub) {
-  const picks = await store.countPicks(sub.search_id, sub.min_score, EVALUATOR_PROMPT_VERSION);
-  const status = sub.status === 'active' ? '▶️ active' : '⏸ paused';
-  const text = [
-    `🔎 "${sub.spec.query}" · ${placesText(sub.spec)} · ${priceText(sub.spec)}`,
-    `${status} · min score ${sub.min_score} · ${lastChecked(sub)} · ${plural(picks, 'pick')} so far`,
-  ].join('\n');
+  const cached = await store.getState(`verdict:${sub.search_id}`)
+    .then((v) => (v ? JSON.parse(v).verdict : null)).catch(() => null);
+  const best = cached ? null : await store.bestPick(sub.search_id, EVALUATOR_PROMPT_VERSION);
+  const digest = digestLine({ spec: sub.spec, cached, best, threshold: CONFIG.recommendationThreshold });
+  const notes = [placesText(sub.spec), lastChecked(sub)];
+  if (sub.status !== 'active') notes.unshift('⏸ paused');
+  const text = [digest, notes.join(' · ')].join('\n');
   const toggle = sub.status === 'active' ? ['⏸ Pause', `sub:pause:${sub.id}`] : ['▶️ Resume', `sub:resume:${sub.id}`];
   const markup = keyboard(
-    [toggle, ['📋 Results', `sub:results:${sub.id}`], ['🎯 Min score', `sub:score:${sub.id}`]],
+    [toggle, ['🏆 Verdict', `sub:results:${sub.id}`], ['🎯 Min score', `sub:score:${sub.id}`]],
     [['✏️ Edit', `sub:edit:${sub.id}`], ['🗑 Delete', `sub:del:${sub.id}`]],
   );
   return { text, markup };
@@ -76,9 +77,9 @@ export async function onSubButton(user, chatId, messageId, action, id, arg) {
       await store.setSubscriptionStatus(user.tg_id, id, 'active');
       return rerender(user, chatId, messageId, id);
     case 'results': {
-      const sent = await sendSearchPicks({ userId: user.tg_id, chatId, search: { id: sub.search_id, spec: sub.spec }, minScore: sub.min_score });
+      const sent = await sendVerdictView({ userId: user.tg_id, chatId, search: { id: sub.search_id, spec: sub.spec } });
       if (sent === 0) {
-        await send(chatId, sub.last_run_at === null ? "This search hasn't finished its first check yet." : `No listings at ${sub.min_score}/100 or more so far.`);
+        await send(chatId, sub.last_run_at === null ? "This search hasn't finished its first check yet." : '🟡 Nothing evaluated yet. Wait for the next check.');
       }
       return;
     }
