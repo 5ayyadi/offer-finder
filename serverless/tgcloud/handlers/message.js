@@ -7,6 +7,7 @@ import { runTick } from '../lib/scheduler.js';
 import { runAdminCommand } from '../lib/admin-commands.js';
 import { dropConversation, onText } from '../lib/conversation.js';
 import { stopAwaitingComment, takeComment } from '../lib/feedback.js';
+import { listSaved } from '../lib/notify.js';
 import { listSearches } from '../lib/subscriptions-ui.js';
 import { send } from '../lib/telegram.js';
 import { helpText, startText } from '../lib/texts.js';
@@ -29,6 +30,8 @@ async function onCommand(user, chatId, text) {
     case '/searches':
     case '/subscriptions':
       return listSearches(user, chatId);
+    case '/saved':
+      return listSaved(user, chatId);
     default:
       if (await runAdminCommand(user, chatId, command, args)) return undefined;
       return send(chatId, "I don't know that command. /help lists what I can do.");

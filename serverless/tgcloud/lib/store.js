@@ -158,12 +158,18 @@ const toListing = (row) => row && { ...row, image_urls: json(row.image_urls, [])
  * link to this search remembers whether the card was in its price/radius range.
  * → { newListing, newForSearch }
  */
-export async function addCard(searchId, card, inRange) {
+export async function addCard(searchId, card, inRange, cardPriceEur = null) {
   const now = clock.now();
+  const before = await db.get(sql`SELECT price_eur, price_raw FROM listings WHERE listing_id = ${card.listing_id}`);
   const listing = await db.run(sql`
-    INSERT INTO listings (listing_id, url, title, status, price_raw, location_text, posted_at_raw, first_seen_at, updated_at)
-    VALUES (${card.listing_id}, ${card.url}, ${card.title}, 'discovered', ${card.price_raw}, ${card.location_text}, ${card.posted_at_raw}, ${now}, ${now})
+    INSERT INTO listings (listing_id, url, title, status, price_raw, price_eur, location_text, posted_at_raw, first_seen_at, updated_at)
+    VALUES (${card.listing_id}, ${card.url}, ${card.title}, 'discovered', ${card.price_raw}, ${cardPriceEur}, ${card.location_text}, ${card.posted_at_raw}, ${now}, ${now})
     ON CONFLICT (listing_id) DO NOTHING RETURNING listing_id`);
+  if (before && cardPriceEur !== null && before.price_eur !== cardPriceEur) {
+    // the card price moved since we last saw this listing: remember the new one
+    await db.run(sql`UPDATE listings SET price_raw = ${card.price_raw}, price_eur = ${cardPriceEur}, updated_at = ${now}
+      WHERE listing_id = ${card.listing_id}`);
+  }
   const link = await db.run(sql`
     INSERT INTO search_listings (search_id, listing_id, in_range, first_seen_at)
     VALUES (${searchId}, ${card.listing_id}, ${inRange ? 1 : 0}, ${now})
@@ -172,7 +178,11 @@ export async function addCard(searchId, card, inRange) {
     // seen before outside the range (e.g. the old card price); now it qualifies
     await db.run(sql`UPDATE search_listings SET in_range = 1 WHERE search_id = ${searchId} AND listing_id = ${card.listing_id}`);
   }
-  return { newListing: listing.rows.length === 1, newForSearch: link.rows.length === 1 };
+  return {
+    newListing: listing.rows.length === 1,
+    newForSearch: link.rows.length === 1,
+    previousPriceEur: before?.price_eur ?? null,
+  };
 }
 
 export async function listingsToFetch(searchId, limit) {
@@ -476,3 +486,81 @@ export const getState = async (key) => (await db.get(sql`SELECT value FROM app_s
 
 export const setState = (key, value) =>
   db.run(sql`INSERT INTO app_state (key, value) VALUES (${key}, ${value}) ON CONFLICT (key) DO UPDATE SET value = excluded.value`);
+
+// --- per-listing feedback and price alerts ----------------------------------------------------------
+
+/** The offer behind a feedback button, with its search, or null. */
+export const evaluationRef = (evaluationId) =>
+  db.get(sql`SELECT id, listing_id, search_id FROM evaluations WHERE id = ${evaluationId}`);
+
+/** Record (or replace) one user's verdict on a listing. */
+export async function recordListingFeedback({ userId, listingId, evaluationId, searchId, verdict }) {
+  const now = clock.now();
+  await db.run(sql`
+    INSERT INTO listing_feedback (user_id, listing_id, evaluation_id, search_id, verdict, created_at, updated_at)
+    VALUES (${userId}, ${listingId}, ${evaluationId ?? null}, ${searchId ?? null}, ${verdict}, ${now}, ${now})
+    ON CONFLICT (user_id, listing_id) DO UPDATE SET
+      evaluation_id = excluded.evaluation_id, search_id = excluded.search_id,
+      verdict = excluded.verdict, updated_at = excluded.updated_at`);
+}
+
+/** Every verdict of one user, with the listing title: the taste profile input. */
+export const feedbackOf = (userId) => db.all(sql`
+  SELECT f.listing_id, f.verdict, l.title
+  FROM listing_feedback f JOIN listings l ON l.listing_id = f.listing_id
+  WHERE f.user_id = ${userId} ORDER BY f.updated_at DESC LIMIT 200`);
+
+/** The user's saved picks, newest first, in pick shape for the pick list. */
+export async function savedPicks(userId, promptVersion) {
+  const rows = await db.all(sql`
+    SELECT ${PICK_COLUMNS}, 1 AS seen_before
+    FROM listing_feedback f
+    JOIN evaluations e ON e.id = f.evaluation_id AND e.prompt_version = ${promptVersion}
+    JOIN listings l ON l.listing_id = f.listing_id
+    WHERE f.user_id = ${userId} AND f.verdict = 'save'
+    ORDER BY f.updated_at DESC LIMIT 50`);
+  return rows.map((row) => ({ ...toPick(row), seenBefore: true }));
+}
+
+/**
+ * Users who should hear about a price drop on this listing: everyone it was
+ * sent to, plus everyone who saved or liked it. → [{ user_id, chat_id }]
+ */
+export const priceDropRecipients = (listingId) => db.all(sql`
+  SELECT user_id, chat_id FROM (
+    SELECT n.user_id AS user_id, u.chat_id AS chat_id
+    FROM notifications n JOIN users u ON u.tg_id = n.user_id
+    WHERE n.listing_id = ${listingId}
+    UNION
+    SELECT f.user_id, u.chat_id
+    FROM listing_feedback f JOIN users u ON u.tg_id = f.user_id
+    WHERE f.listing_id = ${listingId} AND f.verdict IN ('save', 'like')
+  )`);
+
+/** Queue one price-drop alert per recipient; the same drop is queued once. */
+export async function queuePriceAlerts({ listingId, oldPriceEur, newPriceEur, recipients }) {
+  const now = clock.now();
+  let queued = 0;
+  for (const { user_id, chat_id } of recipients) {
+    const { rows } = await db.run(sql`
+      INSERT INTO price_alerts (user_id, chat_id, listing_id, old_price_eur, new_price_eur, created_at)
+      VALUES (${user_id}, ${chat_id}, ${listingId}, ${oldPriceEur}, ${newPriceEur}, ${now})
+      ON CONFLICT (user_id, listing_id, new_price_eur) DO NOTHING RETURNING user_id`);
+    queued += rows.length;
+  }
+  return queued;
+}
+
+/** Pending price-drop alerts with their listing, oldest first. */
+export async function pendingPriceAlerts(limit) {
+  const rows = await db.all(sql`
+    SELECT a.user_id, a.chat_id, a.old_price_eur, a.new_price_eur,
+      l.listing_id, l.url, l.title, l.price_raw, l.location_text, l.image_urls, l.attributes
+    FROM price_alerts a JOIN listings l ON l.listing_id = a.listing_id
+    WHERE a.sent_at IS NULL ORDER BY a.created_at LIMIT ${limit}`);
+  return rows.map((row) => ({ ...row, listing: toListing(row) }));
+}
+
+export const markPriceAlertSent = ({ userId, listingId, newPriceEur }) => db.run(sql`
+  UPDATE price_alerts SET sent_at = ${clock.now()}
+  WHERE user_id = ${userId} AND listing_id = ${listingId} AND new_price_eur = ${newPriceEur}`);

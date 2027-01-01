@@ -4,14 +4,30 @@
 // send is simply retried by the next tick.
 import { api } from 'sdk';
 import { EVALUATOR_PROMPT_VERSION } from './evaluator.js';
-import { CAPTION_LIMIT, formatOffer, formatPickList, offerKeyboard, plural } from './format.js';
+import { CAPTION_LIMIT, escapeHtml, formatOffer, formatPickList, offerKeyboard, plural, shorten, town } from './format.js';
 import * as searchLog from './search-log.js';
 import { placesText } from './spec.js';
 import * as store from './store.js';
+import { applyTaste } from './taste.js';
+import { keyboard, send } from './telegram.js';
 import { checkMarkup, checkOffer, checkPickListChunk } from './template-check.js';
 
 const MAX_IMAGES = 3;
 const TAP_HINT = 'Tap a number for photos and the link.';
+
+/** The verdict buttons under an offer card: pick:<verdict>:<evaluation id>. */
+export const pickFeedbackKeyboard = (evaluationId) => keyboard([
+  ['👍 Good', `pick:like:${evaluationId}`],
+  ['👎 Not for me', `pick:dislike:${evaluationId}`],
+  ['💾 Save', `pick:save:${evaluationId}`],
+  ['✅ Bought', `pick:bought:${evaluationId}`],
+]);
+
+/** This user's taste applied to a pick list: disliked/bought hidden, ranking adjusted. */
+async function tasted(userId, picks) {
+  if (picks.length === 0) return picks;
+  return applyTaste(picks, await store.feedbackOf(userId));
+}
 
 /** Send HTML; if its markup fails our check, or Telegram rejects it (400), the plain version instead. */
 export async function sendWithFallback(params, plainText) {
@@ -82,11 +98,13 @@ export async function notifyPending({ budget, limit = 200 }) {
     groups.get(key).picks.push(pick);
   }
 
-  let total = 0;
+  let total = await sendPriceAlerts({ budget });
   const skippedUsers = new Set();
   for (const group of groups.values()) {
     if (budget.timeLeft() < 2000) break;
     if (skippedUsers.has(group.userId)) continue;
+    group.picks = await tasted(group.userId, group.picks);
+    if (group.picks.length === 0) continue;
     const search = await store.getSearch(group.searchId);
     const header = `🔔 ${plural(group.picks.length, 'new pick')} for "${search.spec.query}" · ${placesText(search.spec)}\n${TAP_HINT}`;
     const { sent, outcome } = await sendPickList({ ...group, header, logId: search.run_state?.log_id ?? null });
@@ -99,7 +117,7 @@ export async function notifyPending({ budget, limit = 200 }) {
 
 /** All picks of a search for someone who just joined it (earlier ones marked "seen before"). → picks listed */
 export async function sendSearchPicks({ userId, chatId, search, minScore, logId = null }) {
-  const picks = await store.picksForSearch(search.id, userId, minScore, EVALUATOR_PROMPT_VERSION);
+  const picks = await tasted(userId, await store.picksForSearch(search.id, userId, minScore, EVALUATOR_PROMPT_VERSION));
   if (picks.length === 0) return 0;
   const header = `🔎 ${plural(picks.length, 'pick')} for "${search.spec.query}" · ${placesText(search.spec)}\n${TAP_HINT}`;
   return (await sendPickList({ userId, chatId, searchId: search.id, picks, header, logId })).sent;
@@ -107,7 +125,8 @@ export async function sendSearchPicks({ userId, chatId, search, minScore, logId 
 
 /** Picks of one search this user hasn't been sent yet (during or after a run they're watching). → picks listed */
 export async function sendNewPicks({ userId, chatId, search, minScore, logId = null }) {
-  const picks = (await store.picksForSearch(search.id, userId, minScore, EVALUATOR_PROMPT_VERSION)).filter((p) => !p.seenBefore);
+  const picks = await tasted(userId,
+    (await store.picksForSearch(search.id, userId, minScore, EVALUATOR_PROMPT_VERSION)).filter((p) => !p.seenBefore));
   if (picks.length === 0) return 0;
   const header = `🔎 ${plural(picks.length, 'new pick')} for "${search.spec.query}" · ${placesText(search.spec)}\n${TAP_HINT}`;
   return (await sendPickList({ userId, chatId, searchId: search.id, picks, header, logId })).sent;
@@ -131,12 +150,13 @@ export async function sendOffer(chatId, evaluationId) {
     }
     try {
       if (images.length === 1) {
-        await api.sendPhoto({ chat_id: chatId, photo: images[0], caption, ...parseMode });
+        await api.sendPhoto({ chat_id: chatId, photo: images[0], caption, ...parseMode, reply_markup: pickFeedbackKeyboard(evaluationId) });
       } else {
         await api.sendMediaGroup({
           chat_id: chatId,
           media: images.map((url, i) => (i === 0 ? { type: 'photo', media: url, caption, ...parseMode } : { type: 'photo', media: url })),
         });
+        await send(chatId, 'Your verdict? It teaches me your taste.', { reply_markup: pickFeedbackKeyboard(evaluationId) });
       }
       return true;
     } catch (error) {
@@ -144,6 +164,66 @@ export async function sendOffer(chatId, evaluationId) {
       console.info(`offer ${evaluationId}: images rejected (${error.description}), sending text`);
     }
   }
-  await sendWithFallback({ chat_id: chatId, text }, formatOffer(listing, evaluation, { html: false }));
+  await sendWithFallback(
+    { chat_id: chatId, text, reply_markup: pickFeedbackKeyboard(evaluationId) },
+    formatOffer(listing, evaluation, { html: false }));
   return true;
+}
+
+const VERDICT_TEXT = {
+  like: '👍 Noted. More like this, then.',
+  dislike: '👎 Noted. I will not send this one again, and similar ones rank lower for you.',
+  save: '💾 Saved. /saved shows your saved picks.',
+  bought: '✅ Congrats! I will not send this one again. Pause the search in /searches if you are done.',
+};
+
+/** A verdict button on an offer card: pick:<verdict>:<evaluation id>. */
+export async function onPickFeedback(user, chatId, verdict, evaluationId) {
+  if (!VERDICT_TEXT[verdict]) return;
+  const ref = await store.evaluationRef(evaluationId);
+  if (!ref) {
+    await send(chatId, 'That offer is no longer available.');
+    return;
+  }
+  await store.recordListingFeedback({
+    userId: user.tg_id, listingId: ref.listing_id,
+    evaluationId: ref.id, searchId: ref.search_id, verdict,
+  });
+  await send(chatId, VERDICT_TEXT[verdict]);
+}
+
+/** /saved: the user's saved picks as a pick list. */
+export async function listSaved(user, chatId) {
+  const picks = await store.savedPicks(user.tg_id, EVALUATOR_PROMPT_VERSION);
+  if (picks.length === 0) {
+    await send(chatId, 'Nothing saved yet. Tap 💾 Save under an offer and it lands here.');
+    return;
+  }
+  const header = `💾 ${plural(picks.length, 'saved pick')}\n${TAP_HINT}`;
+  await sendPickList({ userId: user.tg_id, chatId, searchId: picks[0].search_id, picks, header });
+}
+
+/** Pending price-drop alerts, oldest first. → alerts sent */
+export async function sendPriceAlerts({ budget, limit = 50 }) {
+  let sent = 0;
+  for (const alert of await store.pendingPriceAlerts(limit)) {
+    if (budget.timeLeft() < 2000) break;
+    const { listing } = alert;
+    const text = `📉 <b>Price drop: ${alert.old_price_eur} € → ${alert.new_price_eur} €</b>\n`
+      + `${escapeHtml(shorten(listing.title, 80))} · ${escapeHtml(town(listing.location_text))}\n`
+      + `<a href="${escapeHtml(listing.url)}">View listing</a>`;
+    const plain = `Price drop: ${alert.old_price_eur} € → ${alert.new_price_eur} €\n${listing.title}\n${listing.url}`;
+    try {
+      await sendWithFallback({ chat_id: alert.chat_id, text }, plain);
+    } catch (error) {
+      console.warn(`chat ${alert.chat_id}: price alert not delivered: ${error.description ?? error.message}`);
+      if (error.code === 429) break;
+      continue;
+    }
+    await store.markPriceAlertSent({
+      userId: alert.user_id, listingId: alert.listing_id, newPriceEur: alert.new_price_eur,
+    });
+    sent++;
+  }
+  return sent;
 }

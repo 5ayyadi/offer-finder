@@ -5,13 +5,12 @@
 // The conversation's search_logs row (conversations.log_id, lib/search-log.js) collects
 // the spec calls and becomes the row of the run its 🔎 Search starts (or a join).
 import { isAdmin } from './admin.js';
-import { createBudget } from './budget.js';
 import { CONFIG } from './config.js';
+import { runSliceAndReport } from './continue-run.js';
 import { clock } from './clock.js';
 import { askFeedbackDue } from './feedback.js';
-import { formatSummary, plural } from './format.js';
+import { formatSummary } from './format.js';
 import { sendNewPicks, sendSearchPicks } from './notify.js';
-import { runSearchSlice } from './runner.js';
 import * as searchLog from './search-log.js';
 import { CapError, isRecent, subscribeToSpec } from './searches.js';
 import { services } from './services.js';
@@ -165,42 +164,11 @@ async function confirm(user, chatId, conv) {
 
 /**
  * One slice of a search's run right now, in this invocation (after 🔎 Search, or ⏩ Continue),
- * then this user's new picks so far. The status message says how far the run is; while
- * it isn't done it carries a ⏩ Continue button, so finishing never depends on the scheduler.
+ * then this user's new picks so far. If the run isn't done, background tasks chain the
+ * remaining slices automatically (lib/continue-run.js); the Continue button is only a fallback.
  */
 async function runInline(user, chatId, search, statusMessageId, logId = null) {
-  const leased = await store.claimSearch(search.id, CONFIG.run.leaseS);
-  let result = null;
-  if (leased) {
-    try {
-      const { run } = CONFIG;
-      result = await runSearchSlice(leased, {
-        budget: createBudget({ ms: run.inlineSliceMs, requests: run.requestsPerSlice, llmCalls: run.llmCallsPerSlice }),
-        llm: services.llm(),
-        logId,
-      });
-    } finally {
-      await store.releaseSearch(search.id);
-    }
-  }
-  const minScore = (await store.subscriptionFor(user.tg_id, search.id))?.min_score ?? CONFIG.recommendationThreshold;
-  const runLogId = result?.logId ?? (await store.getSearch(search.id)).run_state?.log_id ?? null;
-  await sendNewPicks({ userId: user.tg_id, chatId, search, minScore, logId: runLogId });
-
-  if (result?.done) {
-    await edit(chatId, statusMessageId, `✅ Search done. ${formatSummary(result.report, minScore)}`);
-    await send(chatId, "🔔 I'll check this search every hour and message you new picks. /searches to manage it.");
-    await askFeedbackDue({ userId: user.tg_id });
-    return;
-  }
-  const report = result?.report ?? (await store.getSearch(search.id)).run_state?.report;
-  const progress = leased && report
-    ? `${plural(report.found, 'listing')} found, ${report.evaluated} evaluated so far`
-    : 'another check of this search is running right now';
-  const stopped = result?.stopped === 'blocked' ? ' Kleinanzeigen is refusing requests at the moment.' : '';
-  await edit(chatId, statusMessageId,
-    `⏳ Still working: ${progress}.${stopped} Picks are sent as soon as they're evaluated. Tap ⏩ Continue to go on now; otherwise the next scheduled check continues.`,
-    keyboard([['⏩ Continue', `run:continue:${search.id}`]]));
+  await runSliceAndReport({ userId: user.tg_id, chatId, searchId: search.id, statusMessageId, logId });
 }
 
 /** The ⏩ Continue button: run:continue:<search id>, for a subscriber of that search. */
