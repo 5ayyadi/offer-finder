@@ -30,11 +30,14 @@ export function helpText(isAdmin) {
     '/new · start a new search',
     '/searches · your searches, each with buttons:',
     '   ⏸ pause / ▶️ resume · 📋 current picks · 🎯 minimum score · ✏️ edit · 🗑 delete',
+    '/saved · picks you saved with 💾',
     "/cancel · drop the search you're describing",
     '/help · this message',
     '',
     '<b>Good to know</b>',
     `• Minimum score (default ${recommendationThreshold}/100): lower it to see more listings, raise it to see only the best.`,
+    '• Under every offer: 👍 good · 👎 not for me · 💾 save · ✅ bought. Your verdicts teach me your taste: similar listings rank higher or lower for you, and a disliked listing never comes back.',
+    '• If a listing I sent you drops in price, I message you the drop.',
     "• Searches with exactly the same criteria are shared. If someone already follows yours, you get its results right away.",
     ...(isAdmin ? [] : [`• Limits: ${caps.activeSubscriptions} active searches per person; per day ${newSearches(caps.newSearchesPerDay)} and ${caps.specCallsPerDay} messages to the AI. Need more? Message @${CONFIG.contact}.`]),
     '• Scores are an AI\'s opinion based only on what the listing says. Always read the listing yourself.',
@@ -57,6 +60,7 @@ export function helpText(isAdmin) {
 export const COMMANDS = [
   { command: 'new', description: 'Start a new search' },
   { command: 'searches', description: 'Your searches: pause, edit, delete' },
+  { command: 'saved', description: 'Your saved picks' },
   { command: 'cancel', description: "Drop the search you're describing" },
   { command: 'help', description: 'How it works and all commands' },
 ];

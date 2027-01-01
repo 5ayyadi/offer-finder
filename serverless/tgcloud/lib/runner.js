@@ -58,8 +58,23 @@ async function collectResults(search, state, budget) {
       state.report.stopped_reason = error.message; // layout change: admins will see it in the run report
     }
     for (const card of cards) {
-      const inRange = inPriceRange(extractPriceEur(card.price_raw ?? '').value, search.spec) && inRadius(extractPlz(card.location_text ?? '').value, search.spec);
-      const { newListing, newForSearch } = await store.addCard(search.id, card, inRange);
+      const cardPriceEur = extractPriceEur(card.price_raw ?? '').value;
+      const inRange = inPriceRange(cardPriceEur, search.spec) && inRadius(extractPlz(card.location_text ?? '').value, search.spec);
+      const { newListing, newForSearch, previousPriceEur } = await store.addCard(search.id, card, inRange, cardPriceEur);
+      // A real drop (at least 5% and 10 €) on a listing people already saw:
+      // queue an alert for them; the tick sends it (lib/notify.js).
+      if (previousPriceEur !== null && cardPriceEur !== null
+        && previousPriceEur - cardPriceEur >= 10
+        && cardPriceEur <= previousPriceEur * 0.95) {
+        const recipients = await store.priceDropRecipients(card.listing_id);
+        if (recipients.length) {
+          await store.queuePriceAlerts({
+            listingId: card.listing_id, oldPriceEur: previousPriceEur,
+            newPriceEur: cardPriceEur, recipients,
+          });
+          console.info(`search ${search.id}: price drop ${previousPriceEur} → ${cardPriceEur} € on ${card.listing_id}, ${recipients.length} alert(s) queued`);
+        }
+      }
       if (!state.seen.includes(card.listing_id)) {
         state.seen.push(card.listing_id);
         state.report.found++;

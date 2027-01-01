@@ -8,7 +8,7 @@ import { welcomeUser } from '../lib/admin.js';
 import { onUserButton } from '../lib/admin-commands.js';
 import { onContinue, onSpecButton } from '../lib/conversation.js';
 import { onFeedbackButton } from '../lib/feedback.js';
-import { sendOffer } from '../lib/notify.js';
+import { onPickFeedback, sendOffer } from '../lib/notify.js';
 import { onSubButton } from '../lib/subscriptions-ui.js';
 import { send } from '../lib/telegram.js';
 
@@ -26,6 +26,8 @@ export default async function (query) {
     case 'offer':
       if (!(await sendOffer(chatId, Number(action)))) await send(chatId, 'That offer is no longer available.');
       return undefined;
+    case 'pick':
+      return onPickFeedback(user, chatId, action, Number(id));
     case 'sub':
       return onSubButton(user, chatId, messageId, action, Number(id), arg);
     case 'user':

@@ -187,3 +187,34 @@ export const searchLogs = table('search_logs', {
   statusCheck: check('chk_search_logs_status', sql`${t.status} IN ('building', 'running', 'completed', 'partial', 'failed', 'cancelled')`),
   ratingCheck: check('chk_search_logs_rating', sql`${t.rating} IS NULL OR ${t.rating} BETWEEN 1 AND 5`),
 }));
+
+/** Per-user verdict on one listing (the buttons on an offer card). One row per
+ * user and listing; the latest verdict wins. Feeds lib/taste.js. */
+export const listingFeedback = table('listing_feedback', {
+  userId: integer('user_id').notNull(),
+  listingId: text('listing_id').notNull(),
+  evaluationId: integer('evaluation_id'),
+  searchId: integer('search_id'),
+  verdict: text('verdict').notNull(), // like | dislike | save | bought
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.userId, t.listingId] }),
+  byUser: index('idx_listing_feedback_user').on(t.userId, t.verdict),
+  verdictCheck: check('chk_listing_feedback_verdict', sql`${t.verdict} IN ('like', 'dislike', 'save', 'bought')`),
+}));
+
+/** A price drop worth telling one user about. One row per user, listing and new
+ * price, so the same drop is never announced twice. sent_at null = pending. */
+export const priceAlerts = table('price_alerts', {
+  userId: integer('user_id').notNull(),
+  chatId: integer('chat_id').notNull(),
+  listingId: text('listing_id').notNull(),
+  oldPriceEur: integer('old_price_eur').notNull(),
+  newPriceEur: integer('new_price_eur').notNull(),
+  createdAt: integer('created_at').notNull(),
+  sentAt: integer('sent_at'),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.userId, t.listingId, t.newPriceEur] }),
+  pending: index('idx_price_alerts_pending').on(t.sentAt),
+}));
