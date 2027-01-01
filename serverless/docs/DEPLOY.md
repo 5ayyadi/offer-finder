@@ -7,8 +7,9 @@ approval gate for both.
 
 `.github/workflows/deploy-serverless.yml` runs on every push to the
 `main` branch that touches `serverless/`, and manually from the
-Actions tab. It tests, generates `tgcloud/lib/secrets.js`, pushes the
-modules to Telegram Serverless, and applies safe (additive) schema changes.
+Actions tab. It tests, fetches the deployed `tgcloud/lib/secrets.js` from Telegram
+(so LLM keys never enter GitHub), pushes the modules to Telegram
+Serverless, and applies safe (additive) schema changes.
 
 ### Secrets
 
@@ -20,12 +21,6 @@ environment, which can also require a manual approval before deploying):
 | Secret | What it is |
 |---|---|
 | `TGCLOUD_TOKEN` | Telegram Serverless CLI access token (`app<id>:<secret>`, from BotFather → Serverless → CLI Access) |
-| `GEMINI_API_KEY` | LLM provider key |
-| `GROQ_API_KEY` | LLM provider key |
-| `OPENROUTER_API_KEY` | LLM provider key |
-| `CEREBRAS_API_KEY` | LLM provider key |
-| `TICK_SECRET` | Shared secret for the tick endpoint |
-| `ADMIN_IDS` | Comma-separated Telegram user ids of the admins |
 
 Security notes:
 
@@ -34,7 +29,7 @@ Security notes:
   review workflow changes in PRs like code.
 - Fork PRs do not get secrets, and this workflow never runs on PRs — only
   on the merged `main` branch and manual dispatch.
-- The generated `secrets.js` exists only on the CI runner and on Telegram
+- The fetched `secrets.js` exists only on the CI runner and on Telegram
   (as a deployed module, same as a local deploy). It is gitignored.
 
 ## Manual
